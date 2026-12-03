@@ -191,6 +191,48 @@ export class ReportsController {
     }
 
     /**
+     * SQL predicate for a farm that MEETS THE REGISTRATION REQUIREMENTS.
+     *
+     * This is the server-side counterpart of the admin panel's
+     * src/pages/farmers/verifiedFarmHelpers.ts rule set (the Verified Farmer
+     * List at /farmers/verified). The two MUST stay in step — if one changes,
+     * change both, or the dashboard card and that list will disagree.
+     *
+     * `farmAlias` is the Farm alias in the surrounding query; `farmerAlias` is
+     * the joined Farmer alias (needed for consent/isActive, which live on
+     * Farmer).
+     *
+     * Rules:
+     *   - farmer active, consent recorded
+     *   - geometryStatus = 'Valid'
+     *   - cropType known
+     *   - calculatedAreaHa present and >= 0.05 ha (smaller polygons are
+     *     degenerate and round to "0.0 ha" in the profile display)
+     *   - totalAreaHa (declared) present
+     *   - no overlapsExistingFarm, no boundaryReviewFlag
+     *
+     * NOTE ON SCOPE: this deliberately does NOT check identityStatus. It is a
+     * data/geometry verdict about the RECORD, not an identity verdict about
+     * the person, and the dashboard labels it as such.
+     */
+    private static readonly QUALIFYING_FARM_SQL =
+        "COALESCE({farmer}.isActive, true) = true" +
+        " AND {farmer}.consent = true" +
+        " AND {farm}.geometryStatus = 'Valid'" +
+        " AND {farm}.cropType IS NOT NULL AND btrim({farm}.cropType) <> ''" +
+        " AND {farm}.calculatedAreaHa IS NOT NULL AND {farm}.calculatedAreaHa >= 0.05" +
+        " AND {farm}.totalAreaHa IS NOT NULL" +
+        " AND COALESCE({farm}.overlapsExistingFarm, false) = false" +
+        " AND COALESCE({farm}.boundaryReviewFlag, false) = false";
+
+    /** Render QUALIFYING_FARM_SQL against specific aliases. */
+    private static qualifyingFarmSql(farmAlias: string, farmerAlias: string): string {
+        return ReportsController.QUALIFYING_FARM_SQL
+            .split("{farm}").join(farmAlias)
+            .split("{farmer}").join(farmerAlias);
+    }
+
+    /**
      * Main dashboard indicator set. Every number below has ONE, clearly
      * separate calculation - per the "do not combine verification,
      * completeness and compliance into one percentage" rule, each of
@@ -208,9 +250,24 @@ export class ReportsController {
 
             // ---- Farmer indicators ----
             const totalFarmers = await this.farmerQuery(filters).getCount();
-            const verifiedFarmers = await this.farmerQuery(filters)
-                .andWhere("farmer.identityStatus = :verified", { verified: "Verified" })
-                .getCount();
+
+            // "Verified Farmers" = farmers with AT LEAST ONE qualifying farm
+            // record, counted ONCE per farmer no matter how many qualifying
+            // farms they hold. Uses the exact same requirement rules as the
+            // Verified Farmer List (/farmers/verified) — see
+            // QUALIFYING_FARM_SQL above.
+            //
+            // Rooted on farmQuery() (which already joins farmer and applies
+            // every dashboard filter) and counted with COUNT(DISTINCT
+            // farmer.id), because a farmer with N qualifying farms would
+            // otherwise be counted N times. This is a data/geometry measure,
+            // NOT identityStatus (every farmer currently has
+            // identityStatus = 'Unverified', so an identity-based count is 0).
+            const qualifyingFarmersRaw = await this.farmQuery(filters)
+                .select("COUNT(DISTINCT farmer.id)", "count")
+                .andWhere(ReportsController.qualifyingFarmSql("farm", "farmer"))
+                .getRawOne();
+            const verifiedFarmers = parseInt(qualifyingFarmersRaw?.count || "0", 10);
 
             const genderRaw = await this.farmerQuery(filters)
                 .select("COALESCE(farmer.gender, 'Unspecified')", "gender")
