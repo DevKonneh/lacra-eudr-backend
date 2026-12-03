@@ -1,5 +1,7 @@
 import { Request, Response } from "express";
+import { SelectQueryBuilder } from "typeorm";
 import { AppDataSource } from "../data-source";
+import { UserRole } from "../entities/User";
 import { Farmer } from "../entities/Farmer";
 import { Farm } from "../entities/Farm";
 import { Shipment } from "../entities/Shipment";
@@ -127,6 +129,36 @@ export class ReportsController {
     private farmRepository = AppDataSource.getRepository(Farm);
 
     /**
+     * Restrict a query to the farmers the requester is authorised to see.
+     *
+     * Mirrors FarmerController.getAll() EXACTLY, so the dashboard numbers and
+     * the list/registry they drill into can never disagree about WHO is in
+     * scope:
+     *   - ADMIN / SUPER_ADMIN: no restriction (national totals).
+     *   - INSPECTOR: farmers they personally registered
+     *     (registeredByUserId = self) PLUS "legacy" farmers created before
+     *     that column existed (registeredByUserId IS NULL).
+     *   - anything else: unscoped here; the routes already gate who may call.
+     *
+     * `registeredByPath` is the SQL path to the FARMER's registeredByUserId
+     * column in the surrounding query — "farmer.registeredByUserId" in both
+     * helpers here, because both join the Farmer table as "farmer". (Using
+     * the farmer's *id* would be wrong: that compares a farmer's primary key
+     * against a user id, which can never match.)
+     *
+     * Returns false when no restriction applies, so callers can tell whether
+     * the query was scoped.
+     */
+    private applyFarmerScope(qb: SelectQueryBuilder<any>, requester: any, registeredByPath = "farmer.registeredByUserId"): boolean {
+        if (requester?.role !== UserRole.INSPECTOR) return false;
+        qb.andWhere(
+            `(${registeredByPath} = :scopeUserId OR ${registeredByPath} IS NULL)`,
+            { scopeUserId: requester.id }
+        );
+        return true;
+    }
+
+    /**
      * Builds a Farm query-builder with every applicable filter applied via
      * a LEFT JOIN to `farmer` (needed for county/district/gender/
      * verificationStatus, which live on Farmer) and a LEFT JOIN to
@@ -134,8 +166,11 @@ export class ReportsController {
      * multi-commodity check). Shared by every farm-based indicator so the
      * "Ensure all dashboard totals match ... Farm Registry" requirement
      * holds by construction - every count is filtered identically.
+     *
+     * Pass `requester` to apply the same per-inspector visibility rule the
+     * Farmer Registry uses (see applyFarmerScope).
      */
-    private farmQuery(filters: DashboardFilters) {
+    private farmQuery(filters: DashboardFilters, requester?: any) {
         // IMPORTANT: do NOT LEFT JOIN plot/plotCommodity here. A farm can
         // have multiple plots (and a plot multiple active commodities), so
         // joining them fans a single farm row out into N rows. That fanout
@@ -172,11 +207,15 @@ export class ReportsController {
             const { sql, params } = complianceStatusWhereSql("farm", filters.complianceStatus);
             qb.andWhere(sql, params);
         }
+        // Per-inspector visibility, matching FarmerController.getAll():
+        // a farm is in scope when its owning farmer is the inspector's own
+        // registration or a legacy record. No-op for ADMIN/SUPER_ADMIN.
+        this.applyFarmerScope(qb, requester);
         return qb;
     }
 
     /** Same idea as farmQuery(), but rooted on Farmer for farmer-based indicators. */
-    private farmerQuery(filters: DashboardFilters) {
+    private farmerQuery(filters: DashboardFilters, requester?: any) {
         const qb = this.farmerRepository
             .createQueryBuilder("farmer")
             .leftJoin("farmer.farms", "farm");
@@ -187,6 +226,7 @@ export class ReportsController {
         if (filters.district) qb.andWhere("farmer.district ILIKE :district", { district: filters.district });
         if (filters.gender) qb.andWhere("farmer.gender = :gender", { gender: filters.gender });
         if (filters.verificationStatus) qb.andWhere("farmer.identityStatus = :vs", { vs: filters.verificationStatus });
+        this.applyFarmerScope(qb, requester);
         return qb;
     }
 
@@ -248,8 +288,13 @@ export class ReportsController {
         try {
             const filters = readFilters(req);
 
+            // Caller identity, used to apply the same per-inspector visibility
+            // rule the Farmer Registry uses (see applyFarmerScope). ADMIN and
+            // SUPER_ADMIN stay unscoped (national totals).
+            const requester = (req as any).user;
+
             // ---- Farmer indicators ----
-            const totalFarmers = await this.farmerQuery(filters).getCount();
+            const totalFarmers = await this.farmerQuery(filters, requester).getCount();
 
             // "Verified Farmers" = farmers with AT LEAST ONE qualifying farm
             // record, counted ONCE per farmer no matter how many qualifying
@@ -263,13 +308,13 @@ export class ReportsController {
             // otherwise be counted N times. This is a data/geometry measure,
             // NOT identityStatus (every farmer currently has
             // identityStatus = 'Unverified', so an identity-based count is 0).
-            const qualifyingFarmersRaw = await this.farmQuery(filters)
+            const qualifyingFarmersRaw = await this.farmQuery(filters, requester)
                 .select("COUNT(DISTINCT farmer.id)", "count")
                 .andWhere(ReportsController.qualifyingFarmSql("farm", "farmer"))
                 .getRawOne();
             const verifiedFarmers = parseInt(qualifyingFarmersRaw?.count || "0", 10);
 
-            const genderRaw = await this.farmerQuery(filters)
+            const genderRaw = await this.farmerQuery(filters, requester)
                 .select("COALESCE(farmer.gender, 'Unspecified')", "gender")
                 .addSelect("COUNT(DISTINCT farmer.id)", "count")
                 .groupBy("farmer.gender")
@@ -282,18 +327,18 @@ export class ReportsController {
             }
 
             // ---- Farm indicators ----
-            const totalFarms = await this.farmQuery(filters).getCount();
+            const totalFarms = await this.farmQuery(filters, requester).getCount();
 
-            const totalMappedHectaresRaw = await this.farmQuery(filters)
+            const totalMappedHectaresRaw = await this.farmQuery(filters, requester)
                 .select("COALESCE(SUM(farm.totalAreaHa), 0)", "sum")
                 .getRawOne();
             const totalMappedHectares = parseFloat(totalMappedHectaresRaw?.sum || "0");
 
-            const farmsWithValidPolygons = await this.farmQuery(filters)
+            const farmsWithValidPolygons = await this.farmQuery(filters, requester)
                 .andWhere("farm.geometryStatus = :valid", { valid: "Valid" })
                 .getCount();
 
-            const farmsNeedingCorrection = await this.farmQuery(filters)
+            const farmsNeedingCorrection = await this.farmQuery(filters, requester)
                 .andWhere("farm.geometryStatus IN (:...needsCorrection)", { needsCorrection: ["Invalid", "Needs Review", "Missing"] })
                 .getCount();
 
@@ -301,7 +346,7 @@ export class ReportsController {
             // assessment (lastRiskAssessmentDate IS NULL). Reported as its
             // own bucket/metric - never silently folded into "Compliant" or
             // "Needs Review".
-            const assessmentPendingFarms = await this.farmQuery(filters)
+            const assessmentPendingFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NULL")
                 .getCount();
             const assessedFarms = totalFarms - assessmentPendingFarms;
@@ -309,13 +354,13 @@ export class ReportsController {
             // "Compliant" ("Assessed Low Risk, Valid Geometry") now REQUIRES a
             // completed assessment in addition to Low risk + Valid geometry,
             // so a never-assessed farm can never be counted here.
-            const compliantFarms = await this.farmQuery(filters)
+            const compliantFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NOT NULL AND farm.riskLevel = :low AND farm.geometryStatus = :valid2", { low: "Low", valid2: "Valid" })
                 .getCount();
-            const mediumRiskFarms = await this.farmQuery(filters)
+            const mediumRiskFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NOT NULL AND (farm.riskLevel = :medium OR (farm.riskLevel = :low3 AND farm.geometryStatus != :valid3))", { medium: "Medium", low3: "Low", valid3: "Valid" })
                 .getCount();
-            const highRiskFarms = await this.farmQuery(filters)
+            const highRiskFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NOT NULL AND farm.riskLevel = :high", { high: "High" })
                 .getCount();
 
@@ -351,7 +396,7 @@ export class ReportsController {
             // for this metric by construction. (Changing that would mean
             // changing `assessmentPendingFarms`, which is exactly what we are
             // not doing here.)
-            const unverifiedAssessmentFarms = await this.farmQuery(filters)
+            const unverifiedAssessmentFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NOT NULL")
                 .andWhere(
                     `COALESCE((
@@ -383,7 +428,7 @@ export class ReportsController {
 
             // Farms by county (Farmer.region, the field this codebase uses
             // as "county" everywhere else - see module doc comment above).
-            const countyRaw = await this.farmQuery(filters)
+            const countyRaw = await this.farmQuery(filters, requester)
                 .select("COALESCE(farmer.region, 'Unspecified')", "county")
                 .addSelect("COUNT(DISTINCT farm.id)", "count")
                 .groupBy("farmer.region")
@@ -402,7 +447,7 @@ export class ReportsController {
             // join is added locally here rather than in the shared
             // farmQuery() builder used by every other (non-grouped) count/
             // sum indicator above.
-            const commodityFromPlotsRaw = await this.farmQuery(filters)
+            const commodityFromPlotsRaw = await this.farmQuery(filters, requester)
                 .leftJoin("farm.plots", "plot")
                 .leftJoin("plot.plotCommodities", "pc")
                 .andWhere("pc.isActive = true")
@@ -416,7 +461,7 @@ export class ReportsController {
                 // No farm has been through the multi-commodity flow yet
                 // in this filtered set - fall back to legacy cropType so
                 // the indicator is never silently empty.
-                const legacyRaw = await this.farmQuery(filters)
+                const legacyRaw = await this.farmQuery(filters, requester)
                     .andWhere("farm.cropType IS NOT NULL")
                     .select("farm.cropType", "commodity")
                     .addSelect("COUNT(DISTINCT farm.id)", "count")
@@ -620,10 +665,15 @@ export class ReportsController {
     async getFarmMappingStats(req: Request, res: Response) {
         try {
             const filters = readFilters(req);
-            const totalFarmers = await this.farmerQuery(filters).getCount();
-            const totalFarms = await this.farmQuery(filters).getCount();
 
-            const genderRaw = await this.farmerQuery(filters)
+            // Caller identity, used to apply the same per-inspector visibility
+            // rule the Farmer Registry uses (see applyFarmerScope). ADMIN and
+            // SUPER_ADMIN stay unscoped (national totals).
+            const requester = (req as any).user;
+            const totalFarmers = await this.farmerQuery(filters, requester).getCount();
+            const totalFarms = await this.farmQuery(filters, requester).getCount();
+
+            const genderRaw = await this.farmerQuery(filters, requester)
                 .select("COALESCE(farmer.gender, 'Unspecified')", "gender")
                 .addSelect("COUNT(DISTINCT farmer.id)", "count")
                 .groupBy("farmer.gender")
@@ -634,7 +684,7 @@ export class ReportsController {
                 genderBreakdown[key] = (genderBreakdown[key] || 0) + parseInt(row.count, 10);
             }
 
-            const cropRaw = await this.farmQuery(filters)
+            const cropRaw = await this.farmQuery(filters, requester)
                 .select("farm.cropType", "cropType")
                 .addSelect("COUNT(DISTINCT farm.id)", "count")
                 .groupBy("farm.cropType")
@@ -644,7 +694,7 @@ export class ReportsController {
                 .map((r) => ({ cropType: r.cropType, count: parseInt(r.count, 10) }))
                 .sort((a, b) => b.count - a.count);
 
-            const farmsWithPolygon = await this.farmQuery(filters).andWhere("farm.geometryStatus = :valid", { valid: "Valid" }).getCount();
+            const farmsWithPolygon = await this.farmQuery(filters, requester).andWhere("farm.geometryStatus = :valid", { valid: "Valid" }).getCount();
             const farmsWithPointOnly = totalFarms - farmsWithPolygon;
 
             return successResponse(res, {
@@ -672,7 +722,12 @@ export class ReportsController {
     async getComplianceCalculationDetails(req: Request, res: Response) {
         try {
             const filters = readFilters(req);
-            const totalFarms = await this.farmQuery(filters).getCount();
+
+            // Caller identity, used to apply the same per-inspector visibility
+            // rule the Farmer Registry uses (see applyFarmerScope). ADMIN and
+            // SUPER_ADMIN stay unscoped (national totals).
+            const requester = (req as any).user;
+            const totalFarms = await this.farmQuery(filters, requester).getCount();
 
             // "Assessed Low Risk, Valid Geometry" now REQUIRES a completed
             // assessment (lastRiskAssessmentDate IS NOT NULL) in addition to
@@ -680,13 +735,13 @@ export class ReportsController {
             // never-assessed farms, which previously could be silently
             // counted here due to riskLevel's non-nullable DB default of
             // "Low".
-            const compliantFarms = await this.farmQuery(filters)
+            const compliantFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NOT NULL AND farm.riskLevel = :low AND farm.geometryStatus = :valid", { low: "Low", valid: "Valid" })
                 .getCount();
 
             // "Assessment Pending": farms with no completed risk assessment
             // at all - a SEPARATE metric from compliance, never blended in.
-            const assessmentPendingFarms = await this.farmQuery(filters)
+            const assessmentPendingFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NULL")
                 .getCount();
             const assessedFarms = totalFarms - assessmentPendingFarms;
@@ -699,7 +754,7 @@ export class ReportsController {
             // long comment there. Reported here so the drill-down that explains
             // complianceRate also explains how much of `assessedFarms` cannot
             // be verified. Does not change numerator/denominator/complianceRate.
-            const unverifiedAssessmentFarms = await this.farmQuery(filters)
+            const unverifiedAssessmentFarms = await this.farmQuery(filters, requester)
                 .andWhere("farm.lastRiskAssessmentDate IS NOT NULL")
                 .andWhere(
                     `COALESCE((
