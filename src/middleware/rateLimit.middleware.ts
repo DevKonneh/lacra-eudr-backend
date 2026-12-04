@@ -105,3 +105,52 @@ export const generalPublicLimiter = rateLimit({
     keyGenerator: (req) => req.ip ?? "unknown",
     skip: (req) => req.ip === "127.0.0.1" || req.ip === "::1",
 });
+
+// ── Geocoding limiter (authenticated, per-user) ─────────────────────────────
+/**
+ * Protects the server-side Google Geocoding key that replaced the app's
+ * embedded REST key.
+ *
+ * Keyed per authenticated USER rather than per IP: the whole point of the move
+ * is that the credential is no longer in the client, so the abuse budget has to
+ * follow the account, not the network. An enumerator sharing one office Wi-Fi
+ * must not exhaust a shared IP bucket, and a leaked token must not be able to
+ * burn the Google billing quota at network speed.
+ *
+ * Default 30 req/min — an interactive typeahead fires roughly one request per
+ * ~600ms of typing, so 30/min comfortably covers one field officer while
+ * capping a scripted loop.
+ *
+ * A per-IP ceiling is layered on top (GEOCODING_IP_MAX, default 120/min) so
+ * many accounts on one NAT egress still can't melt the key together.
+ *
+ * Tunable without a code change:
+ *   RATE_LIMIT_GEOCODING_MAX      (default: 30,  per user per window)
+ *   RATE_LIMIT_GEOCODING_IP_MAX   (default: 120, per IP per window)
+ */
+const geocodingUserKey = (req: { user?: { id?: unknown; userId?: unknown; email?: unknown }; ip?: string }) => {
+    const u = req.user;
+    const id = u?.id ?? u?.userId ?? u?.email;
+    return id ? `user:${String(id)}` : `ip:${req.ip ?? "unknown"}`;
+};
+
+export const geocodingLimiter = rateLimit({
+    windowMs,
+    max: Number(process.env.RATE_LIMIT_GEOCODING_MAX ?? 30),
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    handler: jsonHandler,
+    // NOTE: express-rate-limit v7 rejects a custom keyGenerator that uses the
+    // raw req.ip without acknowledging the IPv6 handling. req.ip is stable
+    // here because the app sets trust proxy for Render's edge.
+    keyGenerator: geocodingUserKey as any,
+});
+
+export const geocodingIpLimiter = rateLimit({
+    windowMs,
+    max: Number(process.env.RATE_LIMIT_GEOCODING_IP_MAX ?? 120),
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    handler: jsonHandler,
+    keyGenerator: (req) => req.ip ?? "unknown",
+});
