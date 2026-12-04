@@ -21,6 +21,29 @@ export const errorHandler = (err: any, req: Request, res: Response, next: NextFu
 
     const message = typeof err?.message === "string" && err.message ? err.message : "Unknown error";
 
+    // multer (POST /farmers, PATCH /farmers/:id — multipart photo uploads)
+    // reports its own cap as a MulterError with a `code` but NO status, so it
+    // used to fall through to 500. This is the path that actually produces an
+    // oversized failure in the field (photos, not the JSON body).
+    // See upload.middleware.ts: limits.fileSize = 15 MB per file.
+    if (err?.name === "MulterError") {
+        switch (err.code) {
+            case "LIMIT_FILE_SIZE":
+                return errorResponse(
+                    res,
+                    "Photo or document too large",
+                    ["A single file exceeds the 15MB per-file limit. Compress the image and retry."],
+                    413,
+                );
+            case "LIMIT_FILE_COUNT":
+                return errorResponse(res, "Too many files", [message], 413);
+            case "LIMIT_UNEXPECTED_FILE":
+                return errorResponse(res, "Unexpected file field", [message], 400);
+            default:
+                return errorResponse(res, "Upload rejected", [message], 400);
+        }
+    }
+
     // body-parser sets `type` for its typed errors and `status`/`statusCode`.
     // See https://github.com/expressjs/body-parser#errors
     switch (err?.type) {
