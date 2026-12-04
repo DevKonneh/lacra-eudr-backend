@@ -95,6 +95,21 @@ export class OfflineSubmission {
     @Column({ nullable: true })
     syncedFarmerId!: string;
 
+    // --- Client build that produced this report (see utils/appVersion.ts) ---
+    // Recorded so a sync failure is permanently attributable to the APK that
+    // caused it. Previously "photos too large" could not be told apart from a
+    // bug fixed releases earlier, because nothing recorded the build.
+    //
+    // Nullable, and deliberately never overwritten with null: installations
+    // that predate version reporting send no version at all, so these stay
+    // NULL ("unknown") rather than inventing a value, and a later report from
+    // a version-reporting build fills them in without erasing what is known.
+    @Column({ type: "varchar", nullable: true })
+    appVersionName!: string | null;
+
+    @Column({ type: "int", nullable: true })
+    appVersionCode!: number | null;
+
     @CreateDateColumn()
     reportedAt!: Date;
 

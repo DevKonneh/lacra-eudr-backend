@@ -47,6 +47,17 @@ export class MobileSyncStatus {
     @Column({ type: "timestamp", nullable: true })
     lastSyncErrorAt!: Date | null;
 
+    // --- Client build that last reported (see utils/appVersion.ts) ---
+    // Lets Monitoring answer "which APK is this device actually running?"
+    // without asking the enumerator. Nullable and only written when the
+    // device actually sent a version, so older installations simply stay
+    // NULL ("unknown") instead of being mislabelled as the current build.
+    @Column({ type: "varchar", nullable: true })
+    appVersionName!: string | null;
+
+    @Column({ type: "int", nullable: true })
+    appVersionCode!: number | null;
+
     @CreateDateColumn()
     createdAt!: Date;
 

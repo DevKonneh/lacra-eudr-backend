@@ -4,6 +4,7 @@ import { OfflineSubmission, OfflineSubmissionStatus } from "../entities/OfflineS
 import { MobileSyncStatus } from "../entities/MobileSyncStatus";
 import { successResponse, errorResponse } from "../utils/response";
 import { AuthRequest } from "../middleware/auth.middleware";
+import { getClientAppVersion } from "../utils/appVersion";
 
 /**
  * Backend visibility for farmer registrations captured on an inspector's
@@ -63,6 +64,14 @@ export class OfflineSubmissionController {
             record.lastError = lastError ?? null as any;
             record.status = record.retryCount > 0 ? OfflineSubmissionStatus.FAILED : OfflineSubmissionStatus.PENDING;
             if (capturedAt) record.capturedAt = new Date(capturedAt);
+
+            // Optional client build. Only assign when the device actually sent
+            // a value, so a version-reporting retry fills in the columns while
+            // a report from an older installation leaves a previously-known
+            // version intact instead of erasing it to null.
+            const appVersion = getClientAppVersion(req);
+            if (appVersion.name !== null) record.appVersionName = appVersion.name;
+            if (appVersion.code !== null) record.appVersionCode = appVersion.code;
 
             await this.repo.save(record);
             return successResponse(res, record, "Offline submission reported", 201);
@@ -191,6 +200,13 @@ export class OfflineSubmissionController {
                 status.lastSyncError = null;
                 status.lastSyncErrorAt = null;
             }
+
+            // Optional client build, same rule as report(): only assign what
+            // the device actually sent, so an older installation reporting in
+            // cannot wipe a version already recorded for this device.
+            const appVersion = getClientAppVersion(req);
+            if (appVersion.name !== null) status.appVersionName = appVersion.name;
+            if (appVersion.code !== null) status.appVersionCode = appVersion.code;
 
             await this.syncStatusRepo.save(status);
             return successResponse(res, status, "Sync status reported");
