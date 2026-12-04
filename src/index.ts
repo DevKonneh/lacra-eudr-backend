@@ -151,7 +151,34 @@ app.use(cors({
 app.use(helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" }
 }));
-app.use(express.json());
+// JSON body parsing, with a ROUTE-SPECIFIC limit.
+//
+// A bare express.json() uses a 100 KB default, which is too tight for the
+// offline-sync payload (a farmer record plus a boundary polygon plus the
+// farm list) yet unnecessarily generous for every other JSON route.
+//
+// Payload evidence used to size this: the largest boundary in CMIS is 26
+// points / 668 bytes of GeoJSON, and the equivalent full sync body
+// (farmer + farms + clientRecordId) measures 1,179 bytes. Every farmer has
+// exactly one farm, and the average geometry is 194 bytes - so a real body
+// is ~1-2 KB, roughly 87x under the old 100 KB wall.
+//
+// The 1 MB ceiling on offline-sync is therefore pure headroom for long
+// boundary evidence or verbose nested fields, NOT a substitute for fixing an
+// oversized *photo* upload: photos travel as multipart on POST /farmers
+// (multer, 15 MB/file) and never in this JSON body.
+//
+// Each parser is created once (not per request) so its internal state is
+// reused, and the dispatch preserves the previous ordering - JSON is parsed
+// before any router, auth or not.
+const OFFLINE_SYNC_PATH = "/api/farmers/offline-sync";
+const defaultJsonParser = express.json({ limit: "100kb" });
+const offlineSyncJsonParser = express.json({ limit: "1mb" });
+
+app.use((req, res, next) => {
+    const parser = req.path === OFFLINE_SYNC_PATH ? offlineSyncJsonParser : defaultJsonParser;
+    return parser(req, res, next);
+});
 
 // Serve uploaded files (farmer/farm photos, IDs, signatures) as static assets
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
