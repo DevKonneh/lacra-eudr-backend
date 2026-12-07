@@ -15,6 +15,7 @@ import { Batch } from "../entities/Batch";
 import { OfflineSubmission } from "../entities/OfflineSubmission";
 import bcrypt from 'bcryptjs';
 import { successResponse, errorResponse } from "../utils/response";
+import { normaliseEmail } from "../utils/emailIdentity";
 import { uploadFileToCloudinary, uploadFilesToCloudinary } from "../utils/cloudUpload";
 import { getGeoIdService, GeoIdService } from "../services/GeoIdService";
 import { buildPlotsForFarm, deriveLegacyCropType, CommodityInput } from "../services/CommodityService";
@@ -388,10 +389,25 @@ export class FarmerController {
             await queryRunner.startTransaction();
 
             try {
-                // 1. Create User (if email is provided)
+                // Email policy shared with /auth/register-farmer and
+                // /farmers/offline-sync (see utils/emailIdentity). A value that
+                // is not an email address is not an identity: it is treated as
+                // though the optional box were left blank. This path already
+                // creates NO login account for a blank email, so it creates
+                // none for a placeholder either - and "none" can no longer
+                // reserve itself in the unique user.email column, which is what
+                // rolled back a real registration in the field.
+                const contactEmail = normaliseEmail(email);
+                if (email && !contactEmail) {
+                    console.warn(
+                        `[farmers:create] Ignoring non-email placeholder as contact email: ${JSON.stringify(String(email).trim())}`
+                    );
+                }
+
+                // 1. Create User (only for a real email address)
                 let user: User | undefined;
-                if (email) {
-                    const existingUser = await queryRunner.manager.findOne(User, { where: { email } });
+                if (contactEmail) {
+                    const existingUser = await queryRunner.manager.findOne(User, { where: { email: contactEmail } });
                     if (existingUser) {
                         await queryRunner.rollbackTransaction();
                         return res.status(400).json({ message: "User with this email already exists" });
@@ -399,7 +415,7 @@ export class FarmerController {
 
                     const hashedPassword = await bcrypt.hash(password || "password123", 10);
                     user = new User();
-                    user.email = email;
+                    user.email = contactEmail;
                     user.password = hashedPassword;
                     user.role = UserRole.FARMER;
                     user.name = `${firstName} ${lastName}`;
@@ -418,7 +434,7 @@ export class FarmerController {
                 const farmer = new Farmer();
                 farmer.firstName = firstName;
                 farmer.lastName = lastName;
-                farmer.email = email;
+                farmer.email = contactEmail as any;
                 farmer.phoneNumber = phoneNumber;
                 farmer.gender = gender;
                 farmer.dob = dob ? new Date(dob) : undefined as any;
@@ -782,7 +798,12 @@ export class FarmerController {
             // represented consistently and multiple farmers without an
             // email can coexist, same as nationalId/clientRecordId already
             // rely on NULL (not "") for their own unique+nullable columns.
-            if (email !== undefined) farmer.email = email.trim() === "" ? null as any : email;
+            //
+            // Same rule as the three registration paths (utils/emailIdentity):
+            // a placeholder such as "none" is not an address, so editing a
+            // farmer and typing one stores NULL rather than re-poisoning the
+            // unique column for every future registration.
+            if (email !== undefined) farmer.email = normaliseEmail(email) ?? null as any;
             farmer.phoneNumber = phoneNumber ?? farmer.phoneNumber;
             farmer.gender = gender ?? farmer.gender;
             farmer.dob = dob ? new Date(dob) : farmer.dob;
@@ -1767,12 +1788,27 @@ export class FarmerController {
                 }
             }
 
+            // Email policy shared with /auth/register-farmer and /farmers
+            // (see utils/emailIdentity). A queued record may carry a placeholder
+            // ("none", a town name) typed into the optional Email box. That is not
+            // an identity, so it is treated as blank: no login account is created
+            // for it and it is never stored as a contact email. Previously the
+            // duplicate-user check ran on the raw string, so ONE placeholder
+            // permanently blocked every later sync that reused it - the whole
+            // queued farmer was refused and their farms were never written.
+            const syncContactEmail = normaliseEmail(farmerData.email);
+            if (farmerData.email && !syncContactEmail) {
+                console.warn(
+                    `[farmers:offline-sync] Ignoring non-email placeholder as contact email: ${JSON.stringify(String(farmerData.email).trim())}`
+                );
+            }
+
             if (farmerData.nationalId) {
                 const dup = await this.farmerRepository.findOneBy({ nationalId: farmerData.nationalId });
                 if (dup) return errorResponse(res, "Farmer with this National ID already exists", [], 400);
             }
-            if (farmerData.email) {
-                const dupUser = await this.userRepository.findOneBy({ email: farmerData.email });
+            if (syncContactEmail) {
+                const dupUser = await this.userRepository.findOneBy({ email: syncContactEmail });
                 if (dupUser) return errorResponse(res, "User with this email already exists", [], 400);
             }
 
@@ -1780,7 +1816,7 @@ export class FarmerController {
             farmer.firstName = farmerData.firstName;
             farmer.lastName = farmerData.lastName;
             farmer.phoneNumber = farmerData.phoneNumber;
-            farmer.email = farmerData.email;
+            farmer.email = syncContactEmail as any;
             farmer.nationalId = farmerData.nationalId;
             farmer.idType = farmerData.idType;
             farmer.idTypeOther = farmerData.idTypeOther;
@@ -1804,9 +1840,9 @@ export class FarmerController {
                 ? clientRecordId
                 : undefined as any;
 
-            if (farmerData.email) {
+            if (syncContactEmail) {
                 const user = new User();
-                user.email = farmerData.email;
+                user.email = syncContactEmail;
                 user.password = await bcrypt.hash(farmerData.password || "password123", 10);
                 user.role = UserRole.FARMER;
                 user.name = `${farmerData.firstName} ${farmerData.lastName}`;

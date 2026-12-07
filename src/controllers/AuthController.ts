@@ -20,6 +20,7 @@ import { SignInAttempt, SignInOutcome } from "../entities/SignInAttempt";
 import { detectPlatform } from "../utils/platformDetector";
 import { recordFarmCaptureFieldEvent } from "../services/FieldEventService";
 import { GeometrySource, classifySubmittedGeometry, annotateGeometryProvenance } from "../services/GeometryProvenance";
+import { resolveFarmerEmail } from "../utils/emailIdentity";
 
 export class AuthController {
     private userRepository = AppDataSource.getRepository(User);
@@ -464,18 +465,30 @@ export class AuthController {
                 }
             }
 
+            // Email policy for this registration (see utils/emailIdentity).
+            // A value that is not actually an email address is NOT an identity:
+            // it is treated as though the optional box were left blank, so the
+            // login uses a generated address and the placeholder can never
+            // reserve itself in the unique `user.email` column. Without this,
+            // typing "none" once permanently rejected every later farmer who
+            // typed "none", rolling back their farm data with the rejection.
+            const emailResolution = resolveFarmerEmail(email);
+            if (emailResolution.discarded) {
+                console.warn(
+                    `[register-farmer] Ignoring non-email placeholder as contact email: ${JSON.stringify(emailResolution.discarded)}`
+                );
+            }
+
             const queryRunner = AppDataSource.createQueryRunner();
             await queryRunner.connect();
             await queryRunner.startTransaction();
 
             try {
-                // Determine email to use
-                let userEmail = email;
-                if (!userEmail) {
-                    const randomId = Math.random().toString(36).substring(2, 10);
-                    userEmail = `farmer_${Date.now()}_${randomId}@lacra.temp`;
-                } else {
-                    // Check existing user only if email was provided
+                // Determine email to use for the login account
+                const userEmail = emailResolution.loginEmail;
+                if (!emailResolution.generated) {
+                    // Only a REAL address can legitimately collide with an
+                    // existing account, so only then is a conflict fatal.
                     const existingUser = await queryRunner.manager.findOne(User, { where: { email: userEmail } });
                     if (existingUser) {
                         await queryRunner.rollbackTransaction();
@@ -513,7 +526,12 @@ export class AuthController {
                 // blocking sync for those farmers with "Duplicate entry: email
                 // already exists." Only store a real value; otherwise leave the
                 // column undefined/NULL so multiple blank-email farmers can coexist.
-                farmer.email = email && String(email).trim() !== '' ? email : undefined;
+                //
+                // `emailResolution.contactEmail` extends that same rule to
+                // non-address placeholders ("none", a town name): they are never
+                // stored as a contact email, because they are not one. The login
+                // account keeps using its generated address (userEmail above).
+                farmer.email = emailResolution.contactEmail;
                 farmer.phoneNumber = phone;
                 farmer.gender = gender;
                 farmer.dob = dob ? new Date(dob) : new Date(); // Handle valid date parsing
