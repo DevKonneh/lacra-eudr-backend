@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import helmet from 'helmet';
 import path from 'path';
+import { getBuildInfo } from "./utils/buildInfo";
 
 dotenv.config();
 
@@ -183,8 +184,29 @@ app.use((req, res, next) => {
 // Serve uploaded files (farmer/farm photos, IDs, signatures) as static assets
 app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
 
+// ── Build identity ────────────────────────────────────────────────────────────
+// UNAUTHENTICATED AND DELIBERATELY SO. Both routes below expose only what a
+// deployment already tells the internet: which commit is serving, when the
+// process started, and how long it has been up. No env values, no hostnames,
+// no connection details -- see utils/buildInfo.ts for what is and is not
+// included, and why the commit is read from the environment rather than git.
+//
+// WHY THESE EXIST: the farmer-registration email fix could not be confirmed
+// live, because "the API answers 200" and "the API is running the fix" are
+// different questions and only the first one was answerable. GET /api/version
+// answers the second: compare its `commit` against the SHA that was pushed.
+//
+// They are registered BEFORE the /api/* routers so a future catch-all router
+// cannot shadow them. Neither route reads the request body or headers, so
+// there is nothing for auth middleware to protect.
 app.get('/', (req, res) => {
-    res.send('LACRA Platform API is running');
+    const build = getBuildInfo();
+    res.send(`LACRA Platform API is running (${build.commit})`);
+});
+
+app.get('/api/version', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json(getBuildInfo());
 });
 
 import riskRoutes from "./routes/risk.routes";

@@ -21,6 +21,7 @@ import { detectPlatform } from "../utils/platformDetector";
 import { recordFarmCaptureFieldEvent } from "../services/FieldEventService";
 import { GeometrySource, classifySubmittedGeometry, annotateGeometryProvenance } from "../services/GeometryProvenance";
 import { resolveFarmerEmail } from "../utils/emailIdentity";
+import { enqueueAssessmentSafely } from "../services/AssessmentQueueService";
 
 export class AuthController {
     private userRepository = AppDataSource.getRepository(User);
@@ -923,13 +924,63 @@ export class AuthController {
                 }
 
                 await queryRunner.commitTransaction();
+
+                // ── Queue automatic satellite assessment (live mobile registration) ──
+                // Deliberately AFTER commitTransaction(), not inside the transaction.
+                // AssessmentQueueService writes through its OWN repositories
+                // (AppDataSource.getRepository), which use separate connections and
+                // therefore cannot see rows that are not yet committed. Enqueueing
+                // before the commit would find no plots and silently queue nothing —
+                // the exact blind spot this change exists to close.
+                //
+                // Runs on EVERY farm this submission created (not just the first):
+                // a multi-farm payload produces one job per eligible plot, so each
+                // verdict attaches to the right parcel.
+                //
+                // Best-effort by design: the field data is already committed and is
+                // the irreplaceable part of the submission, so a queueing failure
+                // must never turn a successful registration into an error response.
+                // enqueueAssessmentSafely() swallows and logs per-farm; the extra
+                // try/catch here guards the unlikely case of it throwing outright.
+                const assessmentSummaries: Record<string, any> = {};
+                for (const farmId of createdFarmIds) {
+                    try {
+                        assessmentSummaries[farmId] = await enqueueAssessmentSafely(
+                            farmId,
+                            "farmer registered (mobile live)",
+                        );
+                    } catch (queueErr: any) {
+                        // Logged with the farm id so the record can be found and
+                        // requeued (scripts/backfill-plot-assessments.ts), since the
+                        // response the client sees cannot carry a retry instruction.
+                        console.error(
+                            `[assessment-queue] Live registration queued no assessment for farm ${farmId} ` +
+                            `(farmer ${farmer.id}, clientRecordId ${clientRecordId ?? "none"}): ` +
+                            `${queueErr?.message}`
+                        );
+                        assessmentSummaries[farmId] = {
+                            queued: 0,
+                            reused: 0,
+                            boundaryReview: 0,
+                            error: "Assessment could not be queued automatically.",
+                        };
+                    }
+                }
+
                 // Return the created farmer/farm ids so the mobile app can, when using
                 // the new EUDR 4+ point boundary capture mode, follow up with
                 // PUT /farms/:id/boundary-evidence to attach the per-point geotagged
                 // photos (farmId here refers to the first/primary farm created).
                 return successResponse(
                     res,
-                    { farmerId: farmer.id, farmId: createdFarmIds[0] || null, farmIds: createdFarmIds },
+                    {
+                        farmerId: farmer.id,
+                        farmId: createdFarmIds[0] || null,
+                        farmIds: createdFarmIds,
+                        // Same key the offline-sync response uses, so the client can
+                        // see screening was queued without waiting for WhISP.
+                        assessmentQueued: assessmentSummaries,
+                    },
                     "Registration successful. Pending approval.",
                     201
                 );

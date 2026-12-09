@@ -711,7 +711,52 @@ export class FarmerController {
 
                 await queryRunner.commitTransaction();
 
-                return successResponse(res, { ...savedFarmer, geometryValidation: geometryResultsByFarmIndex }, "Farmer created successfully", 201);
+                // ── Queue automatic satellite assessment (admin web registration) ──
+                // After commit for the same reason as the mobile path in
+                // AuthController.registerFarmer: AssessmentQueueService writes via
+                // its own repositories/connections, so uncommitted plots would be
+                // invisible and nothing would be queued.
+                //
+                // Covers every farm created in this submission — the parity the
+                // admin form and the field app need so a parcel registered here is
+                // screened exactly like one synced from a handset.
+                //
+                // Best-effort: the farmer/farm rows are already durable, so a queue
+                // problem must not fail the request. Each failure is logged with
+                // its farm id so the record can be requeued by the backfill.
+                const assessmentSummaries: Record<string, any> = {};
+                const createdFarmsForAssessment: Array<{ id: string }> =
+                    (savedFarmer.farms || []).map((f: any) => ({ id: f.id }));
+                for (const farm of createdFarmsForAssessment) {
+                    try {
+                        assessmentSummaries[farm.id] = await enqueueAssessmentSafely(
+                            farm.id,
+                            "farmer registered (admin web)",
+                        );
+                    } catch (queueErr: any) {
+                        console.error(
+                            `[assessment-queue] Admin registration queued no assessment for farm ${farm.id} ` +
+                            `(farmer ${savedFarmer.id}): ${queueErr?.message}`
+                        );
+                        assessmentSummaries[farm.id] = {
+                            queued: 0,
+                            reused: 0,
+                            boundaryReview: 0,
+                            error: "Assessment could not be queued automatically.",
+                        };
+                    }
+                }
+
+                return successResponse(
+                    res,
+                    {
+                        ...savedFarmer,
+                        geometryValidation: geometryResultsByFarmIndex,
+                        assessmentQueued: assessmentSummaries,
+                    },
+                    "Farmer created successfully",
+                    201
+                );
             } catch (error: any) {
                 await queryRunner.rollbackTransaction();
                 console.error("Error creating farmer:", error);
